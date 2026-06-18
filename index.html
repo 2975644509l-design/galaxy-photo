@@ -140,19 +140,28 @@
         // --- 全局配置 ---
         const CONFIG = {
             camDistance: 110,
-            // 星系几何
+            // 星系几何（对数螺旋，复刻参考图双旋臂星系）
             galaxyRadius: 60,        // 星系盘半径
-            diskThickness: 6,        // 星系盘厚度（中心厚外圈薄）
-            numArms: 3,              // 旋臂数
-            spiralTightness: 4,      // 旋臂扭几圈（π 的倍数）
-            particleCount: 5000,     // 旋臂粒子数
-            nebulaCount: 800,        // 星云雾粒子数
-            diskTilt: -0.35,         // 星系盘倾斜（呈椭圆透视）
+            diskThickness: 5,        // 星系盘厚度（中心厚外圈薄）
+            numArms: 2,              // 旋臂数（参考图是双旋臂）
+            armSpread: 0.5,          // 旋臂横向散射
+            spinFactor: 1.0,         // 对数螺旋缠绕因子（越大缠越紧）
+            randomnessPower: 3,      // 散射幂次
+            particleCount: 12000,    // 旋臂粒子数
+            nebulaCount: 600,        // 星云团块粒子
+            diskTilt: -0.5,          // 星系盘倾斜（呈椭圆透视）
             // bloom
-            bloomStrength: 0.9,
-            bloomThreshold: 0.3,
-            bloomRadius: 0.7
+            bloomStrength: 1.1,
+            bloomThreshold: 0.0,
+            bloomRadius: 0.8
         };
+
+        // 颜色梯度（核心暖白 → 中段粉橙 → 外缘深蓝紫），按到中心的归一化距离插值
+        const COLOR_CORE = new THREE.Color(0xfff4dd);   // 核心暖白
+        const COLOR_MID  = new THREE.Color(0xff7766);   // 中段粉橙
+        const COLOR_EDGE = new THREE.Color(0x3355aa);   // 外缘冷蓝
+        const COLOR_DUST = new THREE.Color(0x5522aa);   // 最外尘埃紫
+        const COLOR_NEBULA = new THREE.Color(0xff66aa); // 星云团块粉红
 
         const STATE = { GALAXY: 'galaxy', SCATTER: 'scatter', ZOOM: 'zoom' };
         let currentState = STATE.GALAXY;
@@ -162,6 +171,9 @@
         let scene, camera, renderer, composer;
         let mainGroup = new THREE.Group();
         let galaxyCore, coreGlow;
+        let galaxyParticles, nebulaParticles;   // 旋臂粒子 + 星云团块
+        let particleData = [];                  // 每个旋臂粒子的逻辑数据（用于聚合/散开插值）
+        let nebulaData = [];                    // 星云团块逻辑数据
         let photoMeshes = [];
         let zoomTargetIndex = -1;
         let hoveredPhotoIndex = -1;
@@ -241,6 +253,8 @@
 
             createStarField();
             createGalaxyCore();
+            createGalaxyArms();
+            createNebula();
 
             // 星系盘整体倾斜，呈椭圆透视
             mainGroup.rotation.x = CONFIG.diskTilt;
@@ -316,6 +330,232 @@
             mainGroup.add(coreGlow);
         }
 
+        // --- 颜色梯度工具：按到中心的归一化距离 t(0~1) 返回颜色 ---
+        function getGalaxyColor(t, out) {
+            if (t < 0.33) {
+                // 核心 → 中段
+                const k = t / 0.33;
+                out.copy(COLOR_CORE).lerp(COLOR_MID, k);
+            } else if (t < 0.7) {
+                // 中段 → 外缘
+                const k = (t - 0.33) / 0.37;
+                out.copy(COLOR_MID).lerp(COLOR_EDGE, k);
+            } else {
+                // 外缘 → 尘埃
+                const k = (t - 0.7) / 0.3;
+                out.copy(COLOR_EDGE).lerp(COLOR_DUST, k);
+            }
+            return out;
+        }
+
+        // --- 螺旋旋臂粒子（对数螺旋分布 + 顶点颜色梯度） ---
+        function createGalaxyArms() {
+            const count = CONFIG.particleCount;
+            const positions = new Float32Array(count * 3);
+            const colors = new Float32Array(count * 3);
+            const scales = new Float32Array(count);
+            const tmpColor = new THREE.Color();
+
+            for (let i = 0; i < count; i++) {
+                // t：沿半径方向的归一化位置（0=中心，1=最外缘）
+                // 用 Math.pow 让粒子更多分布在外侧，旋臂才显出来
+                const t = Math.pow(Math.random(), 0.6);
+                const radius = t * CONFIG.galaxyRadius;
+
+                // 旋臂归属：第几条臂
+                const armIndex = i % CONFIG.numArms;
+                // 对数螺旋角度：中心转得多，外圈转得少（典型的星系旋臂）
+                const spinAngle = radius * CONFIG.spinFactor * 0.15;
+                const branchAngle = (armIndex / CONFIG.numArms) * Math.PI * 2;
+                const baseAngle = branchAngle + spinAngle;
+
+                // 粒子偏离旋臂中心线的随机散射（越靠中心散得越开，外圈收紧）
+                const spread = CONFIG.armSpread * (0.4 + t * 0.6);
+                const randX = Math.pow(Math.random(), CONFIG.randomnessPower) * (Math.random() < 0.5 ? 1 : -1) * spread * CONFIG.galaxyRadius * 0.3;
+                const randZ = Math.pow(Math.random(), CONFIG.randomnessPower) * (Math.random() < 0.5 ? 1 : -1) * spread * CONFIG.galaxyRadius * 0.3;
+                // 厚度：中心厚外圈薄（盘状）
+                const randY = Math.pow(Math.random(), CONFIG.randomnessPower) * (Math.random() < 0.5 ? 1 : -1) * CONFIG.diskThickness * (1 - t * 0.7);
+
+                const x = Math.cos(baseAngle) * radius + randX;
+                const z = Math.sin(baseAngle) * radius + randZ;
+                const y = randY;
+
+                positions[i * 3]     = x;
+                positions[i * 3 + 1] = y;
+                positions[i * 3 + 2] = z;
+
+                // 颜色按归一化半径取
+                getGalaxyColor(t, tmpColor);
+                colors[i * 3]     = tmpColor.r;
+                colors[i * 3 + 1] = tmpColor.g;
+                colors[i * 3 + 2] = tmpColor.b;
+
+                // 粒子大小：中心稍大
+                scales[i] = (1.0 - t * 0.5) * (0.6 + Math.random() * 0.8);
+
+                // 记录逻辑数据（聚合态位置 + 散开态目标位置）
+                particleData.push({
+                    galaxyPos: new THREE.Vector3(x, y, z),
+                    scatterPos: randomSpherePoint(70 + Math.random() * 30),
+                    currentPos: new THREE.Vector3(x, y, z),
+                    scale: scales[i],
+                    // 自身随机扰动相位（散开态时飘动）
+                    phase: Math.random() * Math.PI * 2
+                });
+            }
+
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            geo.setAttribute('scale', new THREE.BufferAttribute(scales, 1));
+
+            // ShaderMaterial 做圆形软边粒子（避免方块感）
+            const mat = new THREE.ShaderMaterial({
+                uniforms: {
+                    uPixelRatio: { value: Math.min(window.devicePixelRatio, 1.5) },
+                    uSize: { value: 30.0 }
+                },
+                vertexShader: `
+                    attribute float scale;
+                    attribute vec3 color;
+                    varying vec3 vColor;
+                    uniform float uSize;
+                    uniform float uPixelRatio;
+                    void main() {
+                        vColor = color;
+                        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                        gl_Position = projectionMatrix * mvPosition;
+                        gl_PointSize = uSize * scale * uPixelRatio * (300.0 / -mvPosition.z);
+                    }
+                `,
+                fragmentShader: `
+                    varying vec3 vColor;
+                    void main() {
+                        // 距离中心点的距离做软圆
+                        float d = distance(gl_PointCoord, vec2(0.5));
+                        if (d > 0.5) discard;
+                        float strength = 1.0 - smoothstep(0.0, 0.5, d);
+                        // 中心更亮（加法混合下会爆出光晕）
+                        strength = pow(strength, 1.5);
+                        gl_FragColor = vec4(vColor, strength);
+                    }
+                `,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+
+            galaxyParticles = new THREE.Points(geo, mat);
+            mainGroup.add(galaxyParticles);
+        }
+
+        // --- 星云团块（粉红色大颗粒，散在旋臂上模拟 HII 区） ---
+        function createNebula() {
+            const count = CONFIG.nebulaCount;
+            const positions = new Float32Array(count * 3);
+            const colors = new Float32Array(count * 3);
+            const scales = new Float32Array(count);
+            const tmpColor = new THREE.Color();
+
+            for (let i = 0; i < count; i++) {
+                const t = 0.2 + Math.random() * 0.6; // 集中在中段（核心太亮、外缘太暗都不放团块）
+                const radius = t * CONFIG.galaxyRadius;
+                const armIndex = i % CONFIG.numArms;
+                const spinAngle = radius * CONFIG.spinFactor * 0.15;
+                const branchAngle = (armIndex / CONFIG.numArms) * Math.PI * 2;
+                const baseAngle = branchAngle + spinAngle;
+
+                const spread = CONFIG.armSpread * 0.8;
+                const randX = (Math.random() - 0.5) * spread * CONFIG.galaxyRadius * 0.4;
+                const randZ = (Math.random() - 0.5) * spread * CONFIG.galaxyRadius * 0.4;
+                const randY = (Math.random() - 0.5) * CONFIG.diskThickness * 0.5;
+
+                const x = Math.cos(baseAngle) * radius + randX;
+                const z = Math.sin(baseAngle) * radius + randZ;
+                const y = randY;
+
+                positions[i * 3]     = x;
+                positions[i * 3 + 1] = y;
+                positions[i * 3 + 2] = z;
+
+                // 团块颜色：粉红偏多，偶尔偏蓝偏紫
+                if (Math.random() < 0.7) {
+                    tmpColor.copy(COLOR_NEBULA);
+                } else {
+                    getGalaxyColor(t, tmpColor);
+                }
+                // 加一点亮度
+                tmpColor.multiplyScalar(0.9 + Math.random() * 0.6);
+                colors[i * 3]     = tmpColor.r;
+                colors[i * 3 + 1] = tmpColor.g;
+                colors[i * 3 + 2] = tmpColor.b;
+
+                scales[i] = 1.5 + Math.random() * 2.0;
+
+                nebulaData.push({
+                    galaxyPos: new THREE.Vector3(x, y, z),
+                    scatterPos: randomSpherePoint(80),
+                    currentPos: new THREE.Vector3(x, y, z),
+                    scale: scales[i],
+                    phase: Math.random() * Math.PI * 2
+                });
+            }
+
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+            geo.setAttribute('scale', new THREE.BufferAttribute(scales, 1));
+
+            const mat = new THREE.ShaderMaterial({
+                uniforms: {
+                    uPixelRatio: { value: Math.min(window.devicePixelRatio, 1.5) },
+                    uSize: { value: 80.0 }
+                },
+                vertexShader: `
+                    attribute float scale;
+                    attribute vec3 color;
+                    varying vec3 vColor;
+                    uniform float uSize;
+                    uniform float uPixelRatio;
+                    void main() {
+                        vColor = color;
+                        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                        gl_Position = projectionMatrix * mvPosition;
+                        gl_PointSize = uSize * scale * uPixelRatio * (300.0 / -mvPosition.z);
+                    }
+                `,
+                fragmentShader: `
+                    varying vec3 vColor;
+                    void main() {
+                        float d = distance(gl_PointCoord, vec2(0.5));
+                        if (d > 0.5) discard;
+                        // 更软的团块（雾感）
+                        float strength = 1.0 - smoothstep(0.0, 0.5, d);
+                        strength = pow(strength, 2.0) * 0.35;
+                        gl_FragColor = vec4(vColor, strength);
+                    }
+                `,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+
+            nebulaParticles = new THREE.Points(geo, mat);
+            mainGroup.add(nebulaParticles);
+        }
+
+        // --- 球面随机点（散开态目标用） ---
+        function randomSpherePoint(r) {
+            const u = Math.random(), v = Math.random();
+            const theta = 2 * Math.PI * u;
+            const phi = Math.acos(2 * v - 1);
+            return new THREE.Vector3(
+                r * Math.sin(phi) * Math.cos(theta),
+                r * Math.sin(phi) * Math.sin(theta),
+                r * Math.cos(phi)
+            );
+        }
+
         // --- 核心动画循环 ---
         function animate() {
             requestAnimationFrame(animate);
@@ -333,10 +573,53 @@
                 coreGlow.scale.set(40 * gpulse, 40 * gpulse, 1);
             }
 
+            // 更新粒子位置（聚合/散开插值）
+            updateParticles();
+
             // 全局旋转（聚合态自动慢转，散开态手势驱动）
             handlePhysicsRotation();
 
             composer.render();
+        }
+
+        // --- 粒子状态插值（聚合态=星系形态，散开态=球形扩散） ---
+        function updateParticles() {
+            const isScatter = currentState !== STATE.GALAXY;
+
+            if (galaxyParticles) {
+                const posAttr = galaxyParticles.geometry.attributes.position;
+                const arr = posAttr.array;
+                for (let i = 0; i < particleData.length; i++) {
+                    const p = particleData[i];
+                    const target = isScatter ? p.scatterPos : p.galaxyPos;
+                    p.currentPos.lerp(target, 0.06);
+                    // 散开态加微小飘动
+                    if (isScatter) {
+                        arr[i * 3]     = p.currentPos.x + Math.sin(time + p.phase) * 0.3;
+                        arr[i * 3 + 1] = p.currentPos.y + Math.cos(time * 0.8 + p.phase) * 0.3;
+                        arr[i * 3 + 2] = p.currentPos.z + Math.sin(time * 1.2 + p.phase) * 0.3;
+                    } else {
+                        arr[i * 3]     = p.currentPos.x;
+                        arr[i * 3 + 1] = p.currentPos.y;
+                        arr[i * 3 + 2] = p.currentPos.z;
+                    }
+                }
+                posAttr.needsUpdate = true;
+            }
+
+            if (nebulaParticles) {
+                const posAttr = nebulaParticles.geometry.attributes.position;
+                const arr = posAttr.array;
+                for (let i = 0; i < nebulaData.length; i++) {
+                    const p = nebulaData[i];
+                    const target = isScatter ? p.scatterPos : p.galaxyPos;
+                    p.currentPos.lerp(target, 0.04);
+                    arr[i * 3]     = p.currentPos.x;
+                    arr[i * 3 + 1] = p.currentPos.y;
+                    arr[i * 3 + 2] = p.currentPos.z;
+                }
+                posAttr.needsUpdate = true;
+            }
         }
 
         function handlePhysicsRotation() {
