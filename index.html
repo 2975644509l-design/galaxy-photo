@@ -136,6 +136,7 @@
         import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
         import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
         import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { FilesetResolver, HandLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0';
 
         // --- 全局配置 ---
         const CONFIG = {
@@ -170,6 +171,7 @@
 
         // --- Three.js 变量 ---
         let scene, camera, renderer, composer;
+        let bloomPass;   // 提升到模块级，便于动态调强度
         let mainGroup = new THREE.Group();
         let galaxyCore, coreGlow;
         let galaxyParticles, nebulaParticles;   // 旋臂粒子 + 星云团块
@@ -244,7 +246,7 @@
 
             // 后处理 bloom
             const renderScene = new RenderPass(scene, camera);
-            const bloomPass = new UnrealBloomPass(
+            bloomPass = new UnrealBloomPass(
                 new THREE.Vector2(wrapper.clientWidth, wrapper.clientHeight),
                 CONFIG.bloomStrength, CONFIG.bloomRadius, CONFIG.bloomThreshold
             );
@@ -560,10 +562,17 @@
             });
             const mesh = new THREE.Mesh(geo, mat);
 
-            // 金边（一个稍大的 plane 当 child，z 稍后避免穿插）
+            // 发光晕边（淡青蓝，加法混合，bloom 下自然发光，呼应星系冷调）
             const frame = new THREE.Mesh(
-                new THREE.PlaneGeometry(w + 0.3, h + 0.3),
-                new THREE.MeshBasicMaterial({ color: 0xffd700, side: THREE.DoubleSide, transparent: true })
+                new THREE.PlaneGeometry(w + 0.18, h + 0.18),
+                new THREE.MeshBasicMaterial({
+                    color: 0x88ccff,
+                    side: THREE.DoubleSide,
+                    transparent: true,
+                    opacity: 0.5,
+                    blending: THREE.AdditiveBlending,
+                    depthWrite: false
+                })
             );
             frame.position.z = -0.05;
             mesh.add(frame);
@@ -606,6 +615,55 @@
         function updatePhotos() {
             const isScatter = currentState !== STATE.GALAXY;
 
+            // 散开态：两阶段筛选
+            // 1) 先按手指位置圈出屏幕附近的候选照片（半径 0.25 内）
+            // 2) 在候选里选离镜头最近的那张
+            // 手离所有照片都远时，回退到全局离镜头最近
+            if (currentState === STATE.SCATTER && photoMeshes.length > 0) {
+                const worldPos = new THREE.Vector3();
+                const screenPos = new THREE.Vector3();
+                const FINGER_RADIUS = 0.25;
+
+                // 第一阶段：收集手指附近的候选
+                const candidates = [];
+                photoMeshes.forEach((mesh, idx) => {
+                    mesh.getWorldPosition(worldPos);
+                    screenPos.copy(worldPos).project(camera);
+                    const sx = (screenPos.x + 1) / 2;
+                    const sy = (1 - screenPos.y) / 2;
+                    const fingerDist = Math.sqrt(
+                        Math.pow(sx - handPos.x, 2) +
+                        Math.pow(sy - handPos.y, 2)
+                    );
+                    const cameraDist = worldPos.distanceTo(camera.position);
+                    if (fingerDist < FINGER_RADIUS) {
+                        candidates.push({ idx, cameraDist });
+                    }
+                });
+
+                // 第二阶段：候选里选离镜头最近；无候选则全局最近
+                let bestIdx = -1;
+                let minCameraDist = Infinity;
+                const pool = candidates.length > 0 ? candidates : (() => {
+                    // 回退：收集全部，附上 cameraDist
+                    const all = [];
+                    photoMeshes.forEach((m, i) => {
+                        m.getWorldPosition(worldPos);
+                        all.push({ idx: i, cameraDist: worldPos.distanceTo(camera.position) });
+                    });
+                    return all;
+                })();
+                for (const c of pool) {
+                    if (c.cameraDist < minCameraDist) {
+                        minCameraDist = c.cameraDist;
+                        bestIdx = c.idx;
+                    }
+                }
+                hoveredPhotoIndex = bestIdx;
+            } else {
+                hoveredPhotoIndex = -1;
+            }
+
             photoMeshes.forEach((mesh, idx) => {
                 let targetPos, targetScale;
 
@@ -620,10 +678,12 @@
                     targetPos = isScatter ? mesh.userData.scatterPos : mesh.userData.galaxyPos;
                     targetScale = isHovered ? mesh.userData.baseScale * 1.4 : mesh.userData.baseScale;
 
-                    // 散开态加轻微浮动
+                    // 散开态/放大态背景大幅浮动（让照片明显在飘）
                     if (isScatter) {
                         targetPos = targetPos.clone();
-                        targetPos.y += Math.sin(time * 0.5 + idx) * 1.5;
+                        targetPos.x += Math.sin(time * 0.4 + idx * 1.3) * 5;
+                        targetPos.y += Math.cos(time * 0.5 + idx * 0.7) * 5;
+                        targetPos.z += Math.sin(time * 0.6 + idx * 1.7) * 5;
                     }
                     mesh.lookAt(camera.position);
                 }
@@ -632,11 +692,13 @@
                 const newScale = THREE.MathUtils.lerp(mesh.scale.x, targetScale, 0.1);
                 mesh.scale.setScalar(newScale);
 
-                // 瞄准高亮：金边变白
+                // 瞄准高亮：淡青蓝边框变亮（白蓝色），opacity 拉满
                 const frame = mesh.userData.frame;
                 if (frame) {
-                    const targetColor = (isScatter && idx === hoveredPhotoIndex) ? 0xffffff : 0xffd700;
+                    const isHovered = (isScatter && idx === hoveredPhotoIndex);
+                    const targetColor = isHovered ? 0xccffff : 0x88ccff;
                     frame.material.color.lerp(new THREE.Color(targetColor), 0.2);
+                    frame.material.opacity = THREE.MathUtils.lerp(frame.material.opacity, isHovered ? 1.0 : 0.5, 0.1);
                 }
             });
         }
@@ -656,6 +718,12 @@
             updateParticles();
             // 更新照片位置（聚合=旋臂，散开=扩散，放大=中央）
             updatePhotos();
+
+            // bloom 强度按状态动态调：放大态收到 0.2 避免照片过曝
+            if (bloomPass) {
+                const targetStrength = (currentState === STATE.ZOOM) ? 0.2 : CONFIG.bloomStrength;
+                bloomPass.strength = THREE.MathUtils.lerp(bloomPass.strength, targetStrength, 0.1);
+            }
 
             // 全局旋转（聚合态自动慢转，散开态手势驱动）
             handlePhysicsRotation();
@@ -703,10 +771,200 @@
             }
         }
 
+        // --- MediaPipe 手势识别（单手模式，搬旧 demo 调通的代码） ---
+        async function setupMediaPipe() {
+            try {
+                const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.0/wasm");
+                const handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                    baseOptions: {
+                        modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
+                        delegate: "GPU"
+                    },
+                    runningMode: "VIDEO",
+                    numHands: 1  // 坑3：别上双手
+                });
+
+                const video = document.getElementById("input-video");
+                const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                video.srcObject = stream;
+
+                video.addEventListener("loadeddata", () => {
+                    updateStatus("系统就绪，请伸手", "#0f0");
+                    predictWebcam(handLandmarker, video);
+                });
+            } catch (error) {
+                console.error(error);
+                updateStatus("无法访问摄像头", "#f00");
+            }
+        }
+
+        let lastVideoTime = -1;
+        let lastPredictionTime = 0;
+        const PREDICTION_INTERVAL = 50; // 节流 50ms（20 FPS 检测）
+
+        async function predictWebcam(handLandmarker, video) {
+            const now = performance.now();
+            if (video.currentTime !== lastVideoTime && (now - lastPredictionTime > PREDICTION_INTERVAL)) {
+                lastVideoTime = video.currentTime;
+                lastPredictionTime = now;
+                const result = handLandmarker.detectForVideo(video, now);
+                drawAndProcess(video, result);
+            }
+            requestAnimationFrame(() => predictWebcam(handLandmarker, video));
+        }
+
+        function drawAndProcess(video, result) {
+            const canvas = document.getElementById('skeleton-canvas');
+            const ctx = canvas.getContext('2d');
+            if (canvas.width !== video.videoWidth) {
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
+            }
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            if (result.landmarks && result.landmarks.length > 0) {
+                const landmarks = result.landmarks[0];
+                isHandPresent = true;
+                drawSkeleton(ctx, landmarks, canvas.width, canvas.height);
+                handleGesture(landmarks);
+            } else {
+                isHandPresent = false;
+            }
+        }
+
+        function drawSkeleton(ctx, landmarks, w, h) {
+            ctx.lineWidth = 3;
+            ctx.strokeStyle = '#00ff88';
+            ctx.fillStyle = '#ff4488';
+            const connections = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+            ctx.beginPath();
+            for (let c of connections) {
+                ctx.moveTo(landmarks[c[0]].x * w, landmarks[c[0]].y * h);
+                ctx.lineTo(landmarks[c[1]].x * w, landmarks[c[1]].y * h);
+            }
+            ctx.stroke();
+            for (let p of landmarks) {
+                ctx.beginPath();
+                ctx.arc(p.x * w, p.y * h, 3, 0, 2 * Math.PI);
+                ctx.fill();
+            }
+        }
+
+        // --- 手势判定 + 状态机（坑1/2/3/4 全规避） ---
+        function handleGesture(landmarks) {
+            // 手掌中心（镜像翻转 X，因为摄像头是镜像的）
+            const palmX = 1 - (landmarks[0].x + landmarks[9].x) / 2;
+            const palmY = (landmarks[0].y + landmarks[9].y) / 2;
+
+            // 指数平滑
+            handPos.x = handPos.x * 0.7 + palmX * 0.3;
+            handPos.y = handPos.y * 0.7 + palmY * 0.3;
+
+            // 握拳判定：4 指尖距手腕 < 0.25
+            let folded = 0;
+            const tips = [8, 12, 16, 20];
+            tips.forEach(tipIdx => {
+                const d = Math.sqrt(
+                    Math.pow(landmarks[tipIdx].x - landmarks[0].x, 2) +
+                    Math.pow(landmarks[tipIdx].y - landmarks[0].y, 2)
+                );
+                if (d < 0.25) folded++;
+            });
+
+            // 捏合判定：拇指尖(4)与食指尖(8)距离 < 0.08
+            const dPinch = Math.sqrt(
+                Math.pow(landmarks[4].x - landmarks[8].x, 2) +
+                Math.pow(landmarks[4].y - landmarks[8].y, 2)
+            );
+
+            const isPinch = dPinch < 0.08;
+            const isFist = folded >= 3;
+            const isOpen = !isFist && !isPinch;
+
+            // 状态机
+            if (isPinch && currentState === STATE.SCATTER) {
+                // 坑2：捏合时直接用持续瞄准的照片，不在瞬间重算
+                if (photoMeshes.length > 0) {
+                    switchToZoom();
+                    updateStatus("捏合: 聚焦照片", "#ffd700");
+                } else {
+                    updateStatus("请先上传照片", "#aaa");
+                }
+            } else if (isFist) {
+                if (currentState === STATE.ZOOM) exitZoom();
+                currentState = STATE.GALAXY;
+                rotationVelocity.x = 0; rotationVelocity.y = 0;
+                updateStatus("握拳: 聚合星系", "#0f0");
+            } else if (isOpen) {
+                if (currentState === STATE.ZOOM) {
+                    exitZoom();
+                    currentState = STATE.SCATTER;
+                } else if (currentState === STATE.GALAXY) {
+                    currentState = STATE.SCATTER;
+                    // 重置惯性位置避免跳变
+                    lastHandPos.x = handPos.x; lastHandPos.y = handPos.y;
+                }
+                updateStatus("张手: 星云散开 (挥手旋转)", "#00aaff");
+            }
+        }
+
+        function switchToZoom() {
+            currentState = STATE.ZOOM;
+            targetState = STATE.ZOOM;
+            // 用持续瞄准的那张
+            if (zoomTargetIndex === -1 && photoMeshes.length > 0) {
+                zoomTargetIndex = hoveredPhotoIndex >= 0 ? hoveredPhotoIndex : 0;
+            }
+            // 坑1根治：把被选中的照片摘出 mainGroup 挂到 scene
+            // 这样它不受 mainGroup 旋转/位移影响，能稳稳停在相机正前方
+            if (zoomTargetIndex >= 0) {
+                const mesh = photoMeshes[zoomTargetIndex];
+                if (mesh.parent === mainGroup) {
+                    mainGroup.remove(mesh);
+                    scene.add(mesh);
+                }
+            }
+        }
+
+        // 退出 zoom 时把照片挂回 mainGroup
+        function exitZoom() {
+            if (zoomTargetIndex >= 0 && photoMeshes[zoomTargetIndex]) {
+                const mesh = photoMeshes[zoomTargetIndex];
+                if (mesh.parent === scene) {
+                    scene.remove(mesh);
+                    mainGroup.add(mesh);
+                }
+            }
+            zoomTargetIndex = -1;
+        }
+
         function handlePhysicsRotation() {
-            // Step 1：只有自动慢转，手势部分 Step 4 再接
-            mainGroup.rotation.y += 0.002;
-            // X 轴保持倾斜，不回正（星系盘要一直斜着）
+            if (currentState === STATE.ZOOM) {
+                // 放大态停转，方便看
+                rotationVelocity.x *= 0.8;
+                rotationVelocity.y *= 0.8;
+            } else if (currentState === STATE.SCATTER) {
+                // 散开态：挥手转视角（坑4：灵敏度 0.4/0.2）
+                if (isHandPresent) {
+                    const deltaX = handPos.x - lastHandPos.x;
+                    const deltaY = handPos.y - lastHandPos.y;
+                    if (Math.abs(deltaX) > 0.001) rotationVelocity.y += deltaX * 0.4;
+                    if (Math.abs(deltaY) > 0.001) rotationVelocity.x += deltaY * 0.2;
+                    lastHandPos.x = handPos.x;
+                    lastHandPos.y = handPos.y;
+                }
+                // 应用速度
+                mainGroup.rotation.y += rotationVelocity.y;
+                mainGroup.rotation.x += rotationVelocity.x;
+                // 阻尼
+                rotationVelocity.y *= 0.95;
+                rotationVelocity.x *= 0.95;
+                // X 轴回正（但保留初始倾斜，不让它回成 0）
+                mainGroup.rotation.x = mainGroup.rotation.x * 0.98 + CONFIG.diskTilt * 0.02;
+            } else {
+                // 聚合态自动慢转
+                mainGroup.rotation.y += 0.002;
+            }
         }
 
         function onWindowResize() {
@@ -741,6 +999,7 @@
         // 启动
         initThree();
         animate();
+        setupMediaPipe();
     </script>
 </body>
 </html>
