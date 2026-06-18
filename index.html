@@ -149,9 +149,9 @@
             particleCount: 60000,    // 旋臂粒子数
             nebulaCount: 1200,       // 星云团块粒子
             diskTilt: -0.5,          // 星系盘倾斜（呈椭圆透视）
-            // bloom
+            // bloom（threshold 提高让照片不进 bloom，避免过曝）
             bloomStrength: 0.8,
-            bloomThreshold: 0.2,
+            bloomThreshold: 0.5,
             bloomRadius: 0.6
         };
 
@@ -543,6 +543,104 @@
             );
         }
 
+        // --- 照片混进旋臂（跟主粒子用同样的对数螺旋算法） ---
+        function addPhotoMesh(img) {
+            const tex = new THREE.Texture(img);
+            tex.needsUpdate = true;
+            tex.colorSpace = THREE.SRGBColorSpace;
+
+            // 保持原始比例
+            let w = 4, h = 4;
+            if (img.width > img.height) h = 4 * (img.height / img.width);
+            else w = 4 * (img.width / img.height);
+
+            const geo = new THREE.PlaneGeometry(w, h);
+            const mat = new THREE.MeshBasicMaterial({
+                map: tex, side: THREE.DoubleSide, transparent: true
+            });
+            const mesh = new THREE.Mesh(geo, mat);
+
+            // 金边（一个稍大的 plane 当 child，z 稍后避免穿插）
+            const frame = new THREE.Mesh(
+                new THREE.PlaneGeometry(w + 0.3, h + 0.3),
+                new THREE.MeshBasicMaterial({ color: 0xffd700, side: THREE.DoubleSide, transparent: true })
+            );
+            frame.position.z = -0.05;
+            mesh.add(frame);
+
+            // 跟主粒子相同的对数螺旋算法，让照片落在旋臂带上
+            const photoIdx = photoMeshes.length;
+            const armIndex = photoIdx % CONFIG.numArms;
+            // 半径落在 0.45~0.8 区间（避开过亮核心、不太靠外缘）
+            const t = 0.45 + Math.random() * 0.35;
+            const radius = t * CONFIG.galaxyRadius;
+            const spinAngle = radius * CONFIG.spinFactor;
+            const branchAngle = (armIndex / CONFIG.numArms) * Math.PI * 2;
+            // 照片扰动小一点（落在旋臂线上，别跑偏）
+            const jitter = 0.15;
+            const randomX = Math.pow(Math.random(), CONFIG.randomnessPower) * (Math.random() < 0.5 ? 1 : -1) * jitter * radius;
+            const randomY = Math.pow(Math.random(), CONFIG.randomnessPower) * (Math.random() < 0.5 ? 1 : -1) * jitter * radius * 0.3;
+            const randomZ = Math.pow(Math.random(), CONFIG.randomnessPower) * (Math.random() < 0.5 ? 1 : -1) * jitter * radius;
+
+            const galaxyPos = new THREE.Vector3(
+                Math.cos(branchAngle + spinAngle) * radius + randomX,
+                randomY,
+                Math.sin(branchAngle + spinAngle) * radius + randomZ
+            );
+
+            mesh.userData = {
+                galaxyPos: galaxyPos,
+                scatterPos: randomSpherePoint(70 + Math.random() * 20),
+                baseScale: 1.8,
+                frame: frame
+            };
+            mesh.position.copy(galaxyPos);
+            // 初始朝向：面向相机
+            mesh.lookAt(camera.position);
+
+            photoMeshes.push(mesh);
+            mainGroup.add(mesh);
+        }
+
+        // --- 照片状态更新（聚合=在旋臂，散开=球形扩散，放大=z=50 朝相机） ---
+        function updatePhotos() {
+            const isScatter = currentState !== STATE.GALAXY;
+
+            photoMeshes.forEach((mesh, idx) => {
+                let targetPos, targetScale;
+
+                if (currentState === STATE.ZOOM && idx === zoomTargetIndex) {
+                    // 放大：停到屏幕正中央 z=50（坑1：不跟 group 旋转，朝相机）
+                    targetPos = new THREE.Vector3(0, 0, 50);
+                    targetScale = mesh.userData.baseScale * 5.5;
+                    mesh.lookAt(camera.position);
+                } else {
+                    // 散开态瞄准高亮（Step 4 捏合时直接用 hoveredPhotoIndex）
+                    const isHovered = (isScatter && idx === hoveredPhotoIndex);
+                    targetPos = isScatter ? mesh.userData.scatterPos : mesh.userData.galaxyPos;
+                    targetScale = isHovered ? mesh.userData.baseScale * 1.4 : mesh.userData.baseScale;
+
+                    // 散开态加轻微浮动
+                    if (isScatter) {
+                        targetPos = targetPos.clone();
+                        targetPos.y += Math.sin(time * 0.5 + idx) * 1.5;
+                    }
+                    mesh.lookAt(camera.position);
+                }
+
+                mesh.position.lerp(targetPos, 0.08);
+                const newScale = THREE.MathUtils.lerp(mesh.scale.x, targetScale, 0.1);
+                mesh.scale.setScalar(newScale);
+
+                // 瞄准高亮：金边变白
+                const frame = mesh.userData.frame;
+                if (frame) {
+                    const targetColor = (isScatter && idx === hoveredPhotoIndex) ? 0xffffff : 0xffd700;
+                    frame.material.color.lerp(new THREE.Color(targetColor), 0.2);
+                }
+            });
+        }
+
         // --- 核心动画循环 ---
         function animate() {
             requestAnimationFrame(animate);
@@ -556,6 +654,8 @@
 
             // 更新粒子位置（聚合/散开插值）
             updateParticles();
+            // 更新照片位置（聚合=旋臂，散开=扩散，放大=中央）
+            updatePhotos();
 
             // 全局旋转（聚合态自动慢转，散开态手势驱动）
             handlePhysicsRotation();
@@ -616,6 +716,27 @@
             renderer.setSize(dims.width, dims.height);
             composer.setSize(dims.width, dims.height);
         }
+
+        // --- 照片上传处理 ---
+        document.getElementById('file-input').addEventListener('change', function(e) {
+            const files = e.target.files;
+            if (!files.length) return;
+
+            let loadedCount = 0;
+            for (let i = 0; i < files.length; i++) {
+                const reader = new FileReader();
+                reader.onload = function(evt) {
+                    const img = new Image();
+                    img.src = evt.target.result;
+                    img.onload = () => {
+                        addPhotoMesh(img);
+                        loadedCount++;
+                        updateStatus(`已加载 ${loadedCount} 张照片`, "#88aaff");
+                    };
+                };
+                reader.readAsDataURL(files[i]);
+            }
+        });
 
         // 启动
         initThree();
